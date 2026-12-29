@@ -1,12 +1,16 @@
 // 할 일 — 맥 앱 (메뉴 막대 + 빠른 추가 + 할 일 창)
 // ⌘⇧D: 화면 위쪽에 반투명 입력창 → Enter: 창은 바로 닫히고, 비서(/chat)가 처리하면 맥 알림으로 결과
 //        제목을 치면 아래에 기존 할 일이 뜬다 → ↓로 고르고 Enter 완료 / ⌘⌫ 삭제 / Tab 제목 수정
+// ⌘⇧S: 같은 입력창이 듣기 모드로 열린다 → 말하면 글자로 바뀌고, 말이 끝나면(잠깐 조용하면) 비서에게 보낸다
+//        맥에 내장된 음성 인식(Speech 프레임워크)을 쓴다. 지원되면 기기 안에서만 처리
 // 마감 알림: 마감 10분 전에 맥 알림, 아침에는 오늘 할 일 요약
 // 메뉴 막대 아이콘: 밀린 일·오늘 할 일 (누르면 완료), 할 일 창 열기, 종료
 // 할 일 창: 웹 화면(할 일·캘린더·월간 기록·비서)을 브라우저 없이 독립 창으로. 열려 있는 동안만 Dock에 보인다
 
+import AVFoundation
 import Carbon.HIToolbox
 import Cocoa
+import Speech
 import UserNotifications
 import WebKit
 
@@ -76,6 +80,110 @@ enum Notify {
     }
 }
 
+// MARK: - 음성 인식
+
+/// 마이크로 들은 말을 실시간으로 글자로 바꾼다. 말이 멈추면 onEnd를 부른다
+final class Voice {
+    static let silence: TimeInterval = 1.6   // 이만큼 조용하면 말이 끝난 것으로 본다
+    static let waitFirst: TimeInterval = 8   // 처음 말을 시작하기까지 기다리는 시간
+
+    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ko-KR"))
+    private let engine = AVAudioEngine()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var timer: Timer?
+    private(set) var text = ""
+    private(set) var running = false
+
+    var onText: (String) -> Void = { _ in }
+    var onEnd: (String) -> Void = { _ in }       // 말이 끝남 (빈 문자열이면 아무 말도 못 들음)
+    var onError: (String) -> Void = { _ in }
+
+    /// 마이크·음성 인식 권한을 (처음이면) 물어본 뒤 결과를 알려준다
+    static func authorize(_ done: @escaping (String?) -> Void) {
+        SFSpeechRecognizer.requestAuthorization { speech in
+            AVCaptureDevice.requestAccess(for: .audio) { mic in
+                DispatchQueue.main.async {
+                    if speech != .authorized {
+                        done("음성 인식 권한이 없어. 시스템 설정 › 개인정보 보호 및 보안 › 음성 인식에서 '할 일'을 켜 줘.")
+                    } else if !mic {
+                        done("마이크 권한이 없어. 시스템 설정 › 개인정보 보호 및 보안 › 마이크에서 '할 일'을 켜 줘.")
+                    } else {
+                        done(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    func start(hints: [String]) {
+        stop()
+        guard let recognizer, recognizer.isAvailable else { return onError("지금은 음성 인식을 쓸 수 없어. 잠시 뒤 다시 해 줘.") }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        req.taskHint = .dictation
+        req.addsPunctuation = false
+        req.contextualStrings = Array(hints.prefix(100))   // 할 일 제목을 알려 주면 그 단어를 더 잘 알아듣는다
+        if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 else { return onError("마이크를 찾을 수 없어.") }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in req.append(buffer) }
+        engine.prepare()
+        do { try engine.start() } catch {
+            input.removeTap(onBus: 0)
+            return onError("마이크를 켜지 못했어: \(error.localizedDescription)")
+        }
+
+        request = req
+        text = ""
+        running = true
+        task = recognizer.recognitionTask(with: req) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self, self.running else { return }
+                if let result {
+                    self.text = result.bestTranscription.formattedString
+                    self.onText(self.text)
+                    if result.isFinal { return self.finish() }
+                    self.wait(Voice.silence)
+                } else if error != nil {
+                    self.finish()   // 말이 없었거나 인식이 끊김: 들은 데까지만
+                }
+            }
+        }
+        wait(Voice.waitFirst)
+    }
+
+    private func wait(_ seconds: TimeInterval) {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.finish() }
+    }
+
+    /// 지금까지 들은 것으로 끝낸다
+    func finish() {
+        guard running else { return }
+        let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        stop()
+        onEnd(said)
+    }
+
+    /// 아무것도 보내지 않고 멈춘다
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        running = false
+        if engine.isRunning {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        request?.endAudio()
+        task?.cancel()
+        request = nil
+        task = nil
+    }
+}
+
 // MARK: - 입력창 (Spotlight형)
 
 final class InputPanel: NSPanel {
@@ -99,6 +207,9 @@ final class QuickInput: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var matches: [Todo] = []
     private var selected = -1
     private var editing: Todo?
+    // 듣기 모드
+    let voice = Voice()
+    private(set) var listening = false
 
     override init() {
         panel = InputPanel(contentRect: NSRect(x: 0, y: 0, width: QuickInput.width, height: QuickInput.barHeight),
@@ -145,6 +256,18 @@ final class QuickInput: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
         rowsBox.frame = NSRect(x: 0, y: 0, width: QuickInput.width, height: 0)
         glass.addSubview(rowsBox)
+
+        voice.onText = { [weak self] text in self?.field.stringValue = text }
+        voice.onEnd = { [weak self] text in
+            guard let self else { return }
+            self.hide()
+            if text.isEmpty { Notify.send("아무 말도 못 들었어", "⌘⇧S를 누르고 바로 말해 줘.") }
+            else { self.onSubmit(text) }
+        }
+        voice.onError = { [weak self] message in
+            self?.hide()
+            Notify.send("음성 입력을 할 수 없어", message)
+        }
         render()
     }
 
@@ -153,7 +276,27 @@ final class QuickInput: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     func show() {
         // 마우스가 있는 화면, 위쪽 1/3 지점 가운데
         reset()
-        let mouse = NSEvent.mouseLocation
+        place()
+    }
+
+    /// 듣기 모드로 열기. 이미 듣는 중이면 들은 데까지 바로 보낸다
+    func listen() {
+        if listening { return voice.finish() }
+        Voice.authorize { [weak self] problem in
+            guard let self else { return }
+            if let problem {
+                Notify.send("음성 입력을 할 수 없어", problem)
+                return
+            }
+            if !self.panel.isVisible { self.place() }
+            self.reset()
+            self.listening = true
+            self.render()
+            self.voice.start(hints: self.todos().filter { !$0.done }.map(\.title))
+        }
+    }
+
+    private func place() {        let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main!
         let f = screen.visibleFrame
         panel.setFrameOrigin(NSPoint(x: f.midX - panel.frame.width / 2, y: f.maxY - f.height / 3))
@@ -162,7 +305,17 @@ final class QuickInput: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         panel.makeFirstResponder(field)
     }
 
+    /// 듣기를 멈추고 입력창으로 돌아간다 (들은 글자는 남겨서 고칠 수 있게)
+    private func stopListening() {
+        guard listening else { return }
+        listening = false
+        voice.stop()
+        render()
+    }
+
     func hide() {
+        listening = false
+        voice.stop()
         guard panel.isVisible else { return }
         panel.orderOut(nil)
         // 원래 쓰던 앱으로 포커스 돌려주기 (할 일 창이 떠 있으면 그 창까지 숨기면 안 된다)
@@ -194,6 +347,7 @@ final class QuickInput: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     func controlTextDidChange(_ obj: Notification) {
+        stopListening() // 듣는 중에 직접 치기 시작하면 받아 적기를 멈춘다
         if editing == nil { search() }
     }
 
@@ -209,9 +363,11 @@ final class QuickInput: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     /// 입력 줄 아래에 결과 줄과 도움말을 그리고, 위쪽 가장자리를 고정한 채 창 높이를 맞춘다
     private func render() {
-        let symbol = editing != nil ? "pencil.circle.fill" : "plus.circle.fill"
+        let symbol = listening ? "mic.circle.fill" : editing != nil ? "pencil.circle.fill" : "plus.circle.fill"
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        field.placeholderString = editing != nil ? "새 제목" : "할 일 추가 · 제목을 치면 수정·삭제"
+        icon.contentTintColor = listening ? .systemRed : .controlAccentColor
+        field.placeholderString = listening ? "듣고 있어… 말이 끝나면 비서에게 보낼게"
+            : editing != nil ? "새 제목" : "할 일 추가 · 제목을 치면 수정·삭제"
 
         rowsBox.subviews.forEach { $0.removeFromSuperview() }
         let n = matches.count
@@ -270,6 +426,12 @@ final class QuickInput: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         if textView.hasMarkedText() { return false } // 한글 조합 중이면 조합부터 끝낸다
         let picked = selected >= 0 && selected < matches.count ? matches[selected] : nil
+
+        // 듣는 중: Enter는 들은 데까지 바로 보내기, Esc는 취소
+        if listening {
+            if selector == #selector(NSResponder.insertNewline(_:)) { voice.finish(); return true }
+            if selector == #selector(NSResponder.cancelOperation(_:)) { hide(); return true }
+        }
 
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
@@ -416,7 +578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var todos: [Todo] = []
     var serverDown = false
     var pending = 0 { didSet { updateIcon() } }
-    var hotKey: EventHotKeyRef?
+    var hotKeys: [EventHotKeyRef?] = []
     var signalSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -446,18 +608,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refresh() }
     }
 
-    // ⌘⇧D (Carbon 핫키: 손쉬운 사용 권한 필요 없음)
+    // ⌘⇧D 입력창, ⌘⇧S 음성 입력 (Carbon 핫키: 손쉬운 사용 권한 필요 없음)
     func registerHotKey() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetEventDispatcherTarget(), { _, _, _ in
-            NSLog("단축키 눌림")
-            DispatchQueue.main.async { AppDelegate.shared.toggleInput() }
+        InstallEventHandler(GetEventDispatcherTarget(), { _, event, _ in
+            var id = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            NSLog("단축키 눌림 (\(id.id))")
+            DispatchQueue.main.async {
+                if id.id == 2 { AppDelegate.shared.listen() } else { AppDelegate.shared.toggleInput() }
+            }
             return noErr
         }, 1, &spec, nil, nil)
-        let id = EventHotKeyID(signature: OSType(0x5154_4F44), id: 1) // 'QTOD'
-        let err = RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(cmdKey | shiftKey), id, GetEventDispatcherTarget(), 0, &hotKey)
-        NSLog(err == noErr ? "단축키 ⌘⇧D 등록됨" : "단축키 등록 실패 (\(err)): 다른 앱이 ⌘⇧D를 쓰고 있을 수 있음")
-        if err != noErr { Notify.send("단축키를 쓸 수 없어", "다른 앱이 ⌘⇧D를 쓰고 있어. 메뉴 막대 아이콘의 '빠른 추가…'는 그대로 돼.") }
+        for (num, key, name, menu) in [(UInt32(1), kVK_ANSI_D, "⌘⇧D", "빠른 추가…"), (UInt32(2), kVK_ANSI_S, "⌘⇧S", "말로 추가…")] {
+            var ref: EventHotKeyRef?
+            let id = EventHotKeyID(signature: OSType(0x5154_4F44), id: num) // 'QTOD'
+            let err = RegisterEventHotKey(UInt32(key), UInt32(cmdKey | shiftKey), id, GetEventDispatcherTarget(), 0, &ref)
+            hotKeys.append(ref)
+            NSLog(err == noErr ? "단축키 \(name) 등록됨" : "단축키 등록 실패 (\(err)): 다른 앱이 \(name)를 쓰고 있을 수 있음")
+            if err != noErr { Notify.send("단축키를 쓸 수 없어", "다른 앱이 \(name)를 쓰고 있어. 메뉴 막대 아이콘의 '\(menu)'는 그대로 돼.") }
+        }
 
         // `kill -USR1 <pid>` 로도 입력창을 열 수 있다 (다른 자동화 도구에서 부를 때)
         signal(SIGUSR1, SIG_IGN)
@@ -467,7 +638,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         signalSource = src
     }
 
+    @objc func listen() {
+        input.listen()
+        refresh()
+    }
+
     @objc func toggleInput() {
+        if input.listening { return input.hide() }
         if input.isVisible { return input.hide() }
         input.show()
         refresh() // 방금 다른 곳에서 바뀐 할 일도 찾을 수 있게
@@ -628,6 +805,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         add.keyEquivalentModifierMask = [.command, .shift]
         add.target = self
         menu.addItem(add)
+        let talk = NSMenuItem(title: "말로 추가…", action: #selector(listen), keyEquivalent: "s")
+        talk.keyEquivalentModifierMask = [.command, .shift]
+        talk.target = self
+        menu.addItem(talk)
         let web = NSMenuItem(title: "할 일 열기", action: #selector(openMain), keyEquivalent: "")
         web.target = self
         menu.addItem(web)
@@ -658,6 +839,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "빠른 추가…", action: #selector(toggleInput), keyEquivalent: "")
+        appMenu.addItem(withTitle: "말로 추가…", action: #selector(listen), keyEquivalent: "")
         appMenu.addItem(.separator())
         // ⌘Q는 창만 닫는다. 단축키와 메뉴 막대는 계속 살아 있어야 해서, 완전 종료는 메뉴 막대 아이콘에서
         appMenu.addItem(withTitle: "창 닫기", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "q")
